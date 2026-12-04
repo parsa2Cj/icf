@@ -19,10 +19,10 @@ import { InfoTooltip } from '../ui/InfoTooltip';
 const BOT_NAMES = ['ربات سرمایه‌گذار', 'ربات بازارساز', 'ربات جسور'];
 
 export const SetupScreen: React.FC = () => {
-  const { startGame, theme, toggleTheme } = useGameStore();
-  const [mode, setMode] = useState<GameMode>('VS_AI');
+  const { startGame, theme, toggleTheme, soloBestTurns } = useGameStore();
+  const [mode, setMode] = useState<GameMode>('SOLO');
   const [difficulty, setDifficulty] = useState<GameDifficulty>('IRAN_REALISTIC');
-  const [playerCount, setPlayerCount] = useState<number>(2);
+  const [playerCount, setPlayerCount] = useState<number>(1);
 
   const [configs, setConfigs] = useState<PlayerSetupConfig[]>([
     {
@@ -107,8 +107,13 @@ export const SetupScreen: React.FC = () => {
               </span>
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-2 max-w-2xl">
-              با خرید دارایی‌های مولد و مدیریت بدهی و تورم، درآمد غیرفعال ماهانه خود را از کل هزینه‌های زندگی بیشتر کنید و از «چرخه روزمرگی» وارد «مسیر سریع» شوید.
+              با خرید دارایی‌های مولد، چانه‌زنی در معاملات، ترید طلا و مدیریت بدهی و تورم، درآمد غیرفعال خود را از کل هزینه‌های زندگی بیشتر کنید و از «چرخه روزمرگی» وارد «مسیر سریع» شوید.
             </p>
+            {soloBestTurns !== null && (
+              <div className="inline-flex items-center gap-1.5 mt-2 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-300 text-xs font-bold tabular-nums">
+                🏆 بهترین رکورد تک‌نفره شما: پیروزی در {soloBestTurns} دور
+              </div>
+            )}
           </div>
           <button
             onClick={toggleTheme}

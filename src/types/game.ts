@@ -99,9 +99,13 @@ export interface Player {
 
   // Financials
   cash: number;
+  salaryBonus: number; // افزایش حقوق دائمی از ارتقای مهارت
+  skillUpCount: number; // حداکثر ۵ بار
+  lifestyleCutCount: number; // حداکثر ۳ بار
   baseLivingExpense: number;
   rentExpense: number;
   childrenCount: number; // max 3
+  childCostMultiplier: number; // پیش‌فرض ۱ (با بودجه‌بندی هوشمند ۰.۷۵)
   assets: PlayerAsset[];
   liabilities: PlayerLiability[];
 
@@ -150,7 +154,14 @@ export interface LogEntry {
 
 export type ActiveModal =
   | { type: 'CHOOSE_DEAL_TIER'; playerId: string }
-  | { type: 'OPPORTUNITY'; playerId: string; card: OpportunityCard }
+  | {
+      type: 'OPPORTUNITY';
+      playerId: string;
+      cards: OpportunityCard[];
+      selectedIndex: number;
+      haggleAttempted: boolean;
+      discountPercent: number;
+    }
   | {
       type: 'MARKET';
       playerId: string;
@@ -161,7 +172,7 @@ export type ActiveModal =
   | { type: 'DOODAD'; playerId: string; card: DoodadCard }
   | { type: 'MACRO_EVENT'; playerId: string; card: MacroEventCard }
   | { type: 'CHARITY'; playerId: string; cost: number }
-  | { type: 'BABY'; playerId: string; maxReached: boolean; addedCost: number }
+  | { type: 'BABY'; playerId: string; maxReached: boolean; baseChildCost: number }
   | { type: 'DOWNSIZED'; playerId: string; cost: number; label: string }
   | { type: 'FAST_TRACK_SPACE'; playerId: string; space: FastTrackSpace }
   | { type: 'ESCAPED_RAT_RACE'; playerId: string; initialFastTrackCashFlow: number }

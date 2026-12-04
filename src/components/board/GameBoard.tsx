@@ -1,14 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Baby,
   Briefcase,
   Coins,
   Dices,
+  GraduationCap,
   HeartHandshake,
   Landmark,
   Rocket,
   Scale,
+  Scissors,
   ShoppingBag,
   Sparkles,
   Store,
@@ -20,6 +24,10 @@ import { DREAMS } from '../../data/professions';
 import {
   calculateFinancialSummary,
   FAST_TRACK_WIN_CASHFLOW_GAIN,
+  MAX_LIFESTYLE_CUTS,
+  MAX_SKILL_UPS,
+  SKILL_UP_COST,
+  SKILL_UP_SALARY_GAIN,
 } from '../../engine/financeEngine';
 import { useGameStore } from '../../store/gameStore';
 import type { FastTrackSpaceType } from '../../types/cards';
@@ -195,15 +203,25 @@ export const GameBoard: React.FC = () => {
     players,
     currentPlayerIndex,
     hasRolledThisTurn,
+    usedStrategicActionThisTurn,
+    goldMarketPrice,
+    goldPriceTrend,
     isRollingDice,
     lastDice,
     activeModal,
     logs,
     rollDice,
     endTurn,
+    actionUpgradeSkill,
+    actionCutLifestyle,
+    actionBuyLiveGold,
+    actionSellAllGoldAtMarket,
+    actionBuyFixedIncomeDirect,
   } = useGameStore();
 
+  const [actionToast, setActionToast] = useState<string | null>(null);
   const currentPlayer = players[currentPlayerIndex];
+  const isSolo = players.length === 1;
   const [viewTrack, setViewTrack] = useState<'RAT_RACE' | 'FAST_TRACK'>(
     currentPlayer?.track ?? 'RAT_RACE'
   );
@@ -330,21 +348,29 @@ export const GameBoard: React.FC = () => {
             <div className="px-4 py-2 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-600 dark:text-sky-300 text-xs font-bold">
               ربات در حال تصمیم‌گیری...
             </div>
-          ) : !hasRolledThisTurn ? (
+          ) : !hasRolledThisTurn || isSolo ? (
             <>
               <button
-                onClick={() => rollDice(1)}
+                onClick={() => {
+                  setActionToast(null);
+                  rollDice(1);
+                }}
                 disabled={isRollingDice || Boolean(activeModal)}
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-black text-xs sm:text-sm shadow-md shadow-emerald-500/20 transition active:scale-95 cursor-pointer"
               >
                 <Dices className="w-4 h-4" />
                 {currentPlayer.skippedTurns > 0
                   ? 'عبور از نوبت محرومیت'
+                  : isSolo && hasRolledThisTurn
+                  ? 'انداختن تاس (دور بعدی)'
                   : 'انداختن تاس (۱)'}
               </button>
               {canRollTwo && currentPlayer.skippedTurns === 0 && (
                 <button
-                  onClick={() => rollDice(2)}
+                  onClick={() => {
+                    setActionToast(null);
+                    rollDice(2);
+                  }}
                   disabled={isRollingDice || Boolean(activeModal)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-black text-xs sm:text-sm shadow-md shadow-amber-500/20 transition active:scale-95 cursor-pointer"
                 >
@@ -623,6 +649,155 @@ export const GameBoard: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Strategic Actions & Live Free Market Bar (Rat Race, Human Turn) */}
+      {isHumanTurn && currentPlayer.track === 'RAT_RACE' && (() => {
+        const goldUnits = currentPlayer.assets
+          .filter((a) => a.symbol === 'GOLD_18K')
+          .reduce((s, a) => s + a.quantity, 0);
+        const disabledAll = Boolean(activeModal) || isRollingDice;
+
+        const runAction = (fn: () => { error?: string }) => {
+          const res = fn();
+          setActionToast(res.error ?? null);
+        };
+
+        return (
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/75 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-black flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-amber-500" />
+                اقدامات استراتژیک و بازار آزاد (اختیاری در هر دور)
+                <InfoTooltip
+                  title="آزادی عمل و تصمیم‌گیری در هر دور"
+                  description="منتظر شانس تاس نمانید! در هر دور می‌توانید مستقیماً طلای آب‌شده به نرخ روز معامله کنید، پول بیکار را در صندوق درآمد ثابت پارک کنید، یا مهارت شغلی خود را ارتقا دهید و هزینه‌های زندگی را بهینه کنید."
+                  tip="خرید طلا در کف قیمتی و فروش در سقف، سرمایه اولیه عالی برای معاملات بزرگ می‌سازد."
+                />
+              </div>
+              {actionToast && (
+                <span className="text-[11px] font-bold text-rose-500">
+                  {actionToast}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 text-xs tabular-nums">
+              {/* 1. Live Gold Market */}
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-2.5 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-amber-600 dark:text-amber-400">
+                    نرخ روز طلا
+                  </span>
+                  <span className="font-black flex items-center gap-0.5 text-amber-600 dark:text-amber-300">
+                    {goldMarketPrice} م.ت
+                    {goldPriceTrend === 'UP' && (
+                      <ArrowUp className="w-3 h-3 text-emerald-500" />
+                    )}
+                    {goldPriceTrend === 'DOWN' && (
+                      <ArrowDown className="w-3 h-3 text-rose-500" />
+                    )}
+                  </span>
+                </div>
+                <div className="flex gap-1.5">
+                  <button
+                    onClick={() => runAction(() => actionBuyLiveGold(1))}
+                    disabled={disabledAll || currentPlayer.cash < goldMarketPrice}
+                    className="flex-1 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-black text-[11px] cursor-pointer"
+                  >
+                    خرید ۱ واحد
+                  </button>
+                  <button
+                    onClick={() => runAction(() => actionSellAllGoldAtMarket())}
+                    disabled={disabledAll || goldUnits === 0}
+                    className="flex-1 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-40 font-bold text-[11px] cursor-pointer"
+                  >
+                    فروش ({goldUnits})
+                  </button>
+                </div>
+              </div>
+
+              {/* 2. Fixed Income Direct */}
+              <InfoTooltip
+                title="خرید مستقیم صندوق درآمد ثابت"
+                description="هر زمان پول نقد بیکار دارید می‌توانید یک واحد ۲۰ م.ت صندوق درآمد ثابت بخرید (+۰.۵ م.ت/ماه) و هر وقت خواستید بدون جریمه نقد کنید."
+                wrapperClassName="block h-full"
+              >
+                <button
+                  onClick={() => runAction(() => actionBuyFixedIncomeDirect())}
+                  disabled={disabledAll || currentPlayer.cash < 20}
+                  className="w-full h-full text-right rounded-xl border border-emerald-500/30 bg-emerald-500/5 hover:bg-emerald-500/15 disabled:opacity-40 p-2.5 flex flex-col justify-between gap-1.5 transition cursor-pointer"
+                >
+                  <div className="font-bold text-emerald-600 dark:text-emerald-400 flex items-center justify-between">
+                    <span>صندوق درآمد ثابت</span>
+                    <Landmark className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                    خرید ۲۰ م.ت → <strong>+۰.۵ م.ت/ماه</strong>
+                  </div>
+                </button>
+              </InfoTooltip>
+
+              {/* 3. Upgrade Skill */}
+              <InfoTooltip
+                title="دوره تخصصی و ارتقای مهارت"
+                description={`با سرمایه‌گذاری ${SKILL_UP_COST} م.ت روی مهارت خود، حقوق ماهانه‌تان برای همیشه +${SKILL_UP_SALARY_GAIN} م.ت افزایش می‌یابد (حداکثر ${MAX_SKILL_UPS} بار، یک اقدام مدیریتی در هر دور).`}
+                wrapperClassName="block h-full"
+              >
+                <button
+                  onClick={() => runAction(() => actionUpgradeSkill())}
+                  disabled={
+                    disabledAll ||
+                    usedStrategicActionThisTurn ||
+                    currentPlayer.cash < SKILL_UP_COST ||
+                    (currentPlayer.skillUpCount ?? 0) >= MAX_SKILL_UPS
+                  }
+                  className="w-full h-full text-right rounded-xl border border-sky-500/30 bg-sky-500/5 hover:bg-sky-500/15 disabled:opacity-40 p-2.5 flex flex-col justify-between gap-1.5 transition cursor-pointer"
+                >
+                  <div className="font-bold text-sky-600 dark:text-sky-400 flex items-center justify-between">
+                    <span>
+                      ارتقای مهارت ({currentPlayer.skillUpCount ?? 0}/
+                      {MAX_SKILL_UPS})
+                    </span>
+                    <GraduationCap className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                    {SKILL_UP_COST} م.ت → <strong>+{SKILL_UP_SALARY_GAIN} م.ت حقوق</strong>
+                  </div>
+                </button>
+              </InfoTooltip>
+
+              {/* 4. Cut Lifestyle Expenses */}
+              <InfoTooltip
+                title="بهینه‌سازی هزینه‌های زندگی"
+                description="با پرداخت ۸ م.ت هزینه تغییر سبک زندگی و بودجه‌بندی، ۱۰٪ از هزینه جاری زندگی شما برای همیشه کم می‌شود و خط خروج از چرخه پایین‌تر می‌آید (حداکثر ۳ بار)."
+                wrapperClassName="block h-full"
+              >
+                <button
+                  onClick={() => runAction(() => actionCutLifestyle())}
+                  disabled={
+                    disabledAll ||
+                    usedStrategicActionThisTurn ||
+                    currentPlayer.cash < 8 ||
+                    (currentPlayer.lifestyleCutCount ?? 0) >= MAX_LIFESTYLE_CUTS
+                  }
+                  className="w-full h-full text-right rounded-xl border border-violet-500/30 bg-violet-500/5 hover:bg-violet-500/15 disabled:opacity-40 p-2.5 flex flex-col justify-between gap-1.5 transition cursor-pointer"
+                >
+                  <div className="font-bold text-violet-600 dark:text-violet-400 flex items-center justify-between">
+                    <span>
+                      کاهش هزینه ({currentPlayer.lifestyleCutCount ?? 0}/
+                      {MAX_LIFESTYLE_CUTS})
+                    </span>
+                    <Scissors className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                    ۸ م.ت → <strong>-۱۰٪ هزینه جاری</strong>
+                  </div>
+                </button>
+              </InfoTooltip>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -28,6 +28,7 @@ import {
   checkFastTrackCashFlowWin,
   countPaydayCrossings,
   createPlayer,
+  cutPlayerLifestyle,
   doesAssetMatchMarketCard,
   emergencySellAsset,
   liquidateFixedIncome,
@@ -35,16 +36,13 @@ import {
   repayLiability,
   roundMoney,
   sellAssetToMarket,
+  SKILL_UP_SALARY_GAIN,
   takeBankLoan,
   takeCustomLoan,
   transitionToFastTrack,
+  upgradePlayerSkill,
 } from '../engine/financeEngine';
-import type {
-  DoodadCard,
-  MacroEventCard,
-  MarketCard,
-  OpportunityCard,
-} from '../types/cards';
+import type { OpportunityCard } from '../types/cards';
 import type {
   ActiveModal,
   GameDifficulty,
@@ -79,18 +77,30 @@ function makeLog(
   };
 }
 
+function nextGoldPrice(currentPrice: number, inflationIndex: number): number {
+  const minP = roundMoney(4.2 * inflationIndex);
+  const maxP = roundMoney(9.6 * inflationIndex);
+  const drift = (Math.random() - 0.46) * 2.2 * inflationIndex;
+  const candidate = roundMoney(currentPrice + drift);
+  return Math.max(minP, Math.min(maxP, candidate));
+}
+
 interface GameState {
   screen: 'SETUP' | 'PLAYING';
   theme: 'dark' | 'light';
   mode: GameMode;
   difficulty: GameDifficulty;
   turn: number;
-  inflationIndex: number; // starts at 1.0, grows by 10% on each inflation wave
+  inflationIndex: number;
   inflationWaveCount: number;
+  goldMarketPrice: number; // قیمت لحظه‌ای طلای آب‌شده در بازار آزاد
+  goldPriceTrend: 'UP' | 'DOWN' | 'FLAT';
+  soloBestTurns: number | null;
 
   players: Player[];
   currentPlayerIndex: number;
   hasRolledThisTurn: boolean;
+  usedStrategicActionThisTurn: boolean;
   isRollingDice: boolean;
   lastDice: number[];
 
@@ -116,8 +126,17 @@ interface GameState {
   rollDice: (diceCount?: 1 | 2) => void;
   endTurn: () => void;
 
+  // Strategic Actions (Anytime on your turn)
+  actionUpgradeSkill: () => { error?: string };
+  actionCutLifestyle: () => { error?: string };
+  actionBuyLiveGold: (quantity: number) => { error?: string };
+  actionSellAllGoldAtMarket: () => { error?: string };
+  actionBuyFixedIncomeDirect: () => { error?: string };
+
   // Modal & Card Actions
   chooseDealTier: (tier: 'SMALL' | 'BIG') => void;
+  selectOpportunityIndex: (index: number) => void;
+  haggleOpportunity: () => { succeeded: boolean; message: string };
   buyCurrentOpportunity: (quantity?: number) => { error?: string };
   passCurrentOpportunity: () => void;
   sellOpportunityToPlayer: (
@@ -128,13 +147,15 @@ interface GameState {
   sellAssetOnMarket: (assetId: string) => { error?: string };
   finishMarketResponderTurn: () => void;
 
-  resolveDoodad: (useInstallment: boolean) => void;
+  resolveDoodad: (choice: 'CASH' | 'INSTALLMENT' | 'FRUGAL') => void;
   resolveMacroEvent: (acceptLoan?: boolean) => void;
   resolveCharity: (accept: boolean) => void;
+  resolveBaby: (smartBudget: boolean) => void;
+  resolveDownsized: (choice: 'CLASSIC' | 'FREELANCE' | 'UPSKILL') => void;
   closeSimpleModal: () => void;
   resolveFastTrackSpace: (accept: boolean) => void;
 
-  // Financial Management Actions (anytime on player's turn or rescue)
+  // Financial Management Actions
   playerTakeBankLoan: (playerId: string, amount: number) => { error?: string };
   playerRepayLiability: (
     playerId: string,
@@ -200,15 +221,19 @@ export const useGameStore = create<GameState>()(
     (set, get) => ({
       screen: 'SETUP',
       theme: 'dark',
-      mode: 'VS_AI',
+      mode: 'SOLO',
       difficulty: 'IRAN_REALISTIC',
       turn: 1,
       inflationIndex: 1,
       inflationWaveCount: 0,
+      goldMarketPrice: 5.5,
+      goldPriceTrend: 'FLAT',
+      soloBestTurns: null,
 
       players: [],
       currentPlayerIndex: 0,
       hasRolledThisTurn: false,
+      usedStrategicActionThisTurn: false,
       isRollingDice: false,
       lastDice: [1],
 
@@ -243,9 +268,12 @@ export const useGameStore = create<GameState>()(
           turn: 1,
           inflationIndex: 1,
           inflationWaveCount: 0,
+          goldMarketPrice: 5.5,
+          goldPriceTrend: 'FLAT',
           players,
           currentPlayerIndex: 0,
           hasRolledThisTurn: false,
+          usedStrategicActionThisTurn: false,
           isRollingDice: false,
           lastDice: [1],
           smallDeck: shuffleIds(SMALL_DEALS),
@@ -258,10 +286,16 @@ export const useGameStore = create<GameState>()(
             makeLog(
               1,
               `بازی در حالت «${
+                mode === 'SOLO'
+                  ? 'تک‌نفره (Solo)'
+                  : mode === 'VS_AI'
+                  ? 'مقابل ربات'
+                  : 'چندنفره حضوری'
+              }» و اقتصاد «${
                 difficulty === 'IRAN_REALISTIC'
-                  ? 'اقتصاد واقع‌گرایانه ایران (با تورم)'
-                  : 'آموزشی (بدون تورم)'
-              }» آغاز شد! هدف: درآمد غیرفعال > کل هزینه‌های ماهانه.`,
+                  ? 'واقع‌گرایانه ایران'
+                  : 'آموزشی'
+              }» آغاز شد!`,
               'gold'
             ),
           ],
@@ -278,21 +312,44 @@ export const useGameStore = create<GameState>()(
 
       rollDice: (requestedDiceCount) => {
         const state = get();
-        if (
-          state.hasRolledThisTurn ||
-          state.isRollingDice ||
-          state.activeModal
-        ) {
+        if (state.isRollingDice || state.activeModal) return;
+
+        // In SOLO mode, clicking Roll after finishing a turn automatically starts the next round!
+        const isSoloAutoAdvance =
+          state.players.length === 1 && state.hasRolledThisTurn;
+        if (state.hasRolledThisTurn && !isSoloAutoAdvance) {
           return;
         }
 
-        const currentPlayer = state.players[state.currentPlayerIndex];
+        const effectiveTurn = isSoloAutoAdvance ? state.turn + 1 : state.turn;
+        const newGold = isSoloAutoAdvance
+          ? nextGoldPrice(state.goldMarketPrice, state.inflationIndex)
+          : state.goldMarketPrice;
+        const goldTrend: 'UP' | 'DOWN' | 'FLAT' = isSoloAutoAdvance
+          ? newGold > state.goldMarketPrice
+            ? 'UP'
+            : newGold < state.goldMarketPrice
+            ? 'DOWN'
+            : 'FLAT'
+          : state.goldPriceTrend;
+
+        if (isSoloAutoAdvance) {
+          set({
+            turn: effectiveTurn,
+            goldMarketPrice: newGold,
+            goldPriceTrend: goldTrend,
+            hasRolledThisTurn: false,
+            usedStrategicActionThisTurn: false,
+          });
+        }
+
+        const currentPlayer = get().players[get().currentPlayerIndex];
         if (!currentPlayer || currentPlayer.isBankruptEliminated) return;
 
         // Handle skipped turns
         if (currentPlayer.skippedTurns > 0) {
-          const updatedPlayers = state.players.map((p, idx) =>
-            idx === state.currentPlayerIndex
+          const updatedPlayers = get().players.map((p, idx) =>
+            idx === get().currentPlayerIndex
               ? { ...p, skippedTurns: p.skippedTurns - 1 }
               : p
           );
@@ -301,14 +358,14 @@ export const useGameStore = create<GameState>()(
             hasRolledThisTurn: true,
             logs: [
               makeLog(
-                state.turn,
-                `${currentPlayer.name} به دلیل محرومیت این نوبت را از دست داد (${
+                effectiveTurn,
+                `${currentPlayer.name} این نوبت را به دلیل محرومیت از دست داد (${
                   currentPlayer.skippedTurns - 1
                 } نوبت باقی‌مانده).`,
                 'negative',
                 currentPlayer
               ),
-              ...state.logs,
+              ...get().logs,
             ].slice(0, 80),
           });
           return;
@@ -344,13 +401,10 @@ export const useGameStore = create<GameState>()(
             player.charityTurnsLeft -= 1;
           }
 
-          // ========================================
           // FAST TRACK MOVEMENT
-          // ========================================
           if (player.track === 'FAST_TRACK') {
             const oldPos = player.position;
             const newPos = (oldPos + steps) % FAST_TRACK_SPACES.length;
-            // Count passing Fast Payday spaces (0, 8, 14)
             let ftPaydays = 0;
             for (let i = 1; i <= steps; i++) {
               const p = (oldPos + i) % FAST_TRACK_SPACES.length;
@@ -402,9 +456,7 @@ export const useGameStore = create<GameState>()(
             return;
           }
 
-          // ========================================
           // INNER TRACK (RAT RACE) MOVEMENT
-          // ========================================
           const oldPos = player.position;
           const newPos = (oldPos + steps) % INNER_BOARD_SPACES.length;
           const paydayCrossings = countPaydayCrossings(
@@ -435,7 +487,7 @@ export const useGameStore = create<GameState>()(
           player.position = newPos;
           players[s.currentPlayerIndex] = player;
 
-          // Check automatic inflation wave every 3 payday crossings in IRAN_REALISTIC mode
+          // Automatic inflation wave every 3 payday crossings in IRAN_REALISTIC mode
           if (
             s.difficulty === 'IRAN_REALISTIC' &&
             paydayCrossings > 0 &&
@@ -470,7 +522,6 @@ export const useGameStore = create<GameState>()(
           let doodadDeck = s.doodadDeck;
           let macroDeck = s.macroDeck;
 
-          // Check if negative cash already after negative payday
           if (player.cash < 0) {
             activeModal = {
               type: 'BANKRUPTCY_RESCUE',
@@ -500,7 +551,7 @@ export const useGameStore = create<GameState>()(
                     logs.unshift(
                       makeLog(
                         s.turn,
-                        `کارت بازار «${card.title}»: هزینه‌های زندگی و اجاره همه بازیکنان ۱۰٪ رشد کرد!`,
+                        `کارت بازار «${card.title}»: هزینه‌های زندگی و اجاره ۱۰٪ رشد کرد!`,
                         'negative'
                       )
                     );
@@ -548,7 +599,6 @@ export const useGameStore = create<GameState>()(
                     currentResponderIndex: 0,
                   };
                 } else {
-                  // Offer card: find players who own matching assets
                   const responderIds = players
                     .filter(
                       (p) =>
@@ -604,64 +654,29 @@ export const useGameStore = create<GameState>()(
 
               case 'BABY': {
                 const maxReached = player.childrenCount >= 3;
-                if (!maxReached) {
-                  player = {
-                    ...player,
-                    childrenCount: player.childrenCount + 1,
-                  };
-                  players[s.currentPlayerIndex] = player;
-                  logs.unshift(
-                    makeLog(
-                      s.turn,
-                      `تبریک! فرزند جدید به خانواده ${player.name} اضافه شد (+${player.profession.costPerChild} م.ت هزینه ماهانه).`,
-                      'gold',
-                      player
-                    )
-                  );
-                }
                 activeModal = {
                   type: 'BABY',
                   playerId: player.id,
                   maxReached,
-                  addedCost: maxReached ? 0 : player.profession.costPerChild,
+                  baseChildCost: roundMoney(
+                    player.profession.costPerChild *
+                      (player.childCostMultiplier ?? 1)
+                  ),
                 };
                 break;
               }
 
               case 'DOWNSIZED': {
                 const summary = calculateFinancialSummary(player);
-                const cost = summary.totalExpenses;
                 const label = player.profession.isSelfEmployed
                   ? 'رکود بازار و بی‌مشتری شدن'
                   : 'تعدیل نیرو';
-                player = {
-                  ...player,
-                  cash: roundMoney(player.cash - cost),
-                  skippedTurns: player.skippedTurns + 2,
+                activeModal = {
+                  type: 'DOWNSIZED',
+                  playerId: player.id,
+                  cost: summary.totalExpenses,
+                  label,
                 };
-                players[s.currentPlayerIndex] = player;
-                logs.unshift(
-                  makeLog(
-                    s.turn,
-                    `${player.name} دچار «${label}» شد: پرداخت ${cost} م.ت و از دست دادن ۲ نوبت.`,
-                    'negative',
-                    player
-                  )
-                );
-                if (player.cash < 0) {
-                  activeModal = {
-                    type: 'BANKRUPTCY_RESCUE',
-                    playerId: player.id,
-                    deficit: Math.abs(player.cash),
-                  };
-                } else {
-                  activeModal = {
-                    type: 'DOWNSIZED',
-                    playerId: player.id,
-                    cost,
-                    label,
-                  };
-                }
                 break;
               }
 
@@ -690,50 +705,386 @@ export const useGameStore = create<GameState>()(
             activeModal,
             logs: logs.slice(0, 80),
           });
-        }, 420);
+        }, 380);
       },
 
+      // ==========================================
+      // STRATEGIC TURN ACTIONS (Player Agency!)
+      // ==========================================
+      actionUpgradeSkill: () => {
+        const s = get();
+        if (s.usedStrategicActionThisTurn) {
+          return { error: 'در هر دور فقط یک اقدام مدیریتی می‌توانید انجام دهید.' };
+        }
+        const player = s.players[s.currentPlayerIndex];
+        if (!player || player.isBot || player.track !== 'RAT_RACE') {
+          return { error: 'امکان انجام این اقدام وجود ندارد.' };
+        }
+        const { player: updated, error } = upgradePlayerSkill(player);
+        if (error) return { error };
+
+        const players = s.players.map((p, i) =>
+          i === s.currentPlayerIndex ? recordHistory(updated, s.turn) : p
+        );
+        set({
+          players,
+          usedStrategicActionThisTurn: true,
+          logs: [
+            makeLog(
+              s.turn,
+              `🎓 ${updated.name} در دوره ارتقای مهارت شرکت کرد: حقوق ماهانه برای همیشه +${SKILL_UP_SALARY_GAIN} م.ت افزایش یافت!`,
+              'positive',
+              updated
+            ),
+            ...s.logs,
+          ].slice(0, 80),
+        });
+        return {};
+      },
+
+      actionCutLifestyle: () => {
+        const s = get();
+        if (s.usedStrategicActionThisTurn) {
+          return { error: 'در هر دور فقط یک اقدام مدیریتی می‌توانید انجام دهید.' };
+        }
+        const player = s.players[s.currentPlayerIndex];
+        if (!player || player.isBot || player.track !== 'RAT_RACE') {
+          return { error: 'امکان انجام این اقدام وجود ندارد.' };
+        }
+        const optCost = 8;
+        if (player.cash < optCost) {
+          return { error: `برای بهینه‌سازی هزینه‌های زندگی به ${optCost} م.ت نیاز دارید.` };
+        }
+        const { player: cut, savedAmount, error } = cutPlayerLifestyle({
+          ...player,
+          cash: roundMoney(player.cash - optCost),
+        });
+        if (error) return { error };
+
+        let finalPlayer = recordHistory(cut, s.turn);
+        const summary = calculateFinancialSummary(finalPlayer);
+        const logs = [
+          makeLog(
+            s.turn,
+            `✂️ ${finalPlayer.name} هزینه‌های زندگی را بهینه کرد (-${savedAmount} م.ت از هزینه ماهانه کم شد).`,
+            'positive',
+            finalPlayer
+          ),
+          ...s.logs,
+        ];
+        let activeModal = s.activeModal;
+        if (summary.isOutOfRatRace && !activeModal) {
+          finalPlayer = transitionToFastTrack(finalPlayer);
+          logs.unshift(
+            makeLog(
+              s.turn,
+              `🎉 با کاهش هزینه‌ها، ${finalPlayer.name} از چرخه روزمرگی خارج شد!`,
+              'gold',
+              finalPlayer
+            )
+          );
+          activeModal = {
+            type: 'ESCAPED_RAT_RACE',
+            playerId: finalPlayer.id,
+            initialFastTrackCashFlow: finalPlayer.fastTrackInitialCashFlow,
+          };
+        }
+
+        const players = s.players.map((p, i) =>
+          i === s.currentPlayerIndex ? finalPlayer : p
+        );
+        set({
+          players,
+          usedStrategicActionThisTurn: true,
+          activeModal,
+          logs: logs.slice(0, 80),
+        });
+        return {};
+      },
+
+      actionBuyLiveGold: (quantity) => {
+        const s = get();
+        const player = s.players[s.currentPlayerIndex];
+        if (!player || player.isBot || player.track !== 'RAT_RACE') {
+          return { error: 'امکان خرید طلا نیست.' };
+        }
+        const qty = Math.max(1, Math.floor(quantity));
+        const unitPrice = s.goldMarketPrice;
+        const total = roundMoney(unitPrice * qty);
+        if (player.cash < total) {
+          return { error: `نقدینگی کافی ندارید (نیاز به ${total} م.ت).` };
+        }
+
+        const existingGold = player.assets.find((a) => a.symbol === 'GOLD_18K');
+        const updatedAssets = existingGold
+          ? player.assets.map((a) =>
+              a.id === existingGold.id
+                ? {
+                    ...a,
+                    quantity: a.quantity + qty,
+                    downPayment: roundMoney(a.downPayment + total),
+                    unitCost: roundMoney(
+                      (a.downPayment + total) / (a.quantity + qty)
+                    ),
+                  }
+                : a
+            )
+          : [
+              ...player.assets,
+              {
+                id: `${player.id}-live-gold-${Date.now()}`,
+                cardId: 'live-gold',
+                title: 'طلای آب‌شده ۱۸ عیار (بازار آزاد)',
+                assetType: 'GOLD_FX' as const,
+                symbol: 'GOLD_18K',
+                quantity: qty,
+                unitCost: unitPrice,
+                downPayment: total,
+                debtAttached: 0,
+                monthlyCashFlow: 0,
+                unitCashFlow: 0,
+              },
+            ];
+
+        const updated: Player = {
+          ...player,
+          cash: roundMoney(player.cash - total),
+          assets: updatedAssets,
+        };
+        const players = s.players.map((p, i) =>
+          i === s.currentPlayerIndex ? recordHistory(updated, s.turn) : p
+        );
+        set({
+          players,
+          logs: [
+            makeLog(
+              s.turn,
+              `🪙 ${updated.name} تعداد ${qty} واحد طلای آب‌شده به نرخ روز ${unitPrice} م.ت خرید (${total} م.ت).`,
+              'info',
+              updated
+            ),
+            ...s.logs,
+          ].slice(0, 80),
+        });
+        return {};
+      },
+
+      actionSellAllGoldAtMarket: () => {
+        const s = get();
+        const player = s.players[s.currentPlayerIndex];
+        if (!player || player.isBot) return { error: 'بازیکن نامعتبر.' };
+
+        const goldAssets = player.assets.filter((a) => a.symbol === 'GOLD_18K');
+        if (goldAssets.length === 0) {
+          return { error: 'شما طلای آب‌شده‌ای برای فروش ندارید.' };
+        }
+
+        const totalUnits = goldAssets.reduce((sum, a) => sum + a.quantity, 0);
+        const totalProceeds = roundMoney(totalUnits * s.goldMarketPrice);
+
+        const updated: Player = {
+          ...player,
+          cash: roundMoney(player.cash + totalProceeds),
+          assets: player.assets.filter((a) => a.symbol !== 'GOLD_18K'),
+        };
+        const players = s.players.map((p, i) =>
+          i === s.currentPlayerIndex ? recordHistory(updated, s.turn) : p
+        );
+        set({
+          players,
+          logs: [
+            makeLog(
+              s.turn,
+              `🪙 ${updated.name} کل ${totalUnits} واحد طلای خود را به نرخ روز ${s.goldMarketPrice} م.ت فروخت (+${totalProceeds} م.ت).`,
+              'positive',
+              updated
+            ),
+            ...s.logs,
+          ].slice(0, 80),
+        });
+        return {};
+      },
+
+      actionBuyFixedIncomeDirect: () => {
+        const s = get();
+        const player = s.players[s.currentPlayerIndex];
+        if (!player || player.isBot || player.track !== 'RAT_RACE') {
+          return { error: 'امکان خرید صندوق نیست.' };
+        }
+        const fixedCard = SMALL_DEALS.find((c) => c.id === 'sd-fixed-1')!;
+        const { player: updated, error } = buyOpportunity(player, fixedCard, 1, 1);
+        if (error) return { error };
+
+        let finalPlayer = recordHistory(updated, s.turn);
+        const summary = calculateFinancialSummary(finalPlayer);
+        const logs = [
+          makeLog(
+            s.turn,
+            `🏦 ${finalPlayer.name} یک واحد صندوق درآمد ثابت بانکی خرید (۲۰ م.ت | +۰.۵ م.ت/ماه).`,
+            'positive',
+            finalPlayer
+          ),
+          ...s.logs,
+        ];
+        let activeModal = s.activeModal;
+        if (summary.isOutOfRatRace && !activeModal) {
+          finalPlayer = transitionToFastTrack(finalPlayer);
+          activeModal = {
+            type: 'ESCAPED_RAT_RACE',
+            playerId: finalPlayer.id,
+            initialFastTrackCashFlow: finalPlayer.fastTrackInitialCashFlow,
+          };
+        }
+
+        const players = s.players.map((p, i) =>
+          i === s.currentPlayerIndex ? finalPlayer : p
+        );
+        set({ players, activeModal, logs: logs.slice(0, 80) });
+        return {};
+      },
+
+      // ==========================================
+      // 2-CARD OPPORTUNITY DRAFT + HAGGLING
+      // ==========================================
       chooseDealTier: (tier) => {
         const s = get();
         const modal = s.activeModal;
         if (!modal || modal.type !== 'CHOOSE_DEAL_TIER') return;
 
         if (tier === 'SMALL') {
-          const { card, nextDeck } = drawFromDeck(s.smallDeck, SMALL_DEALS);
+          const first = drawFromDeck(s.smallDeck, SMALL_DEALS);
+          const second = drawFromDeck(first.nextDeck, SMALL_DEALS);
+          const cards: OpportunityCard[] =
+            second.card.id !== first.card.id
+              ? [first.card, second.card]
+              : [first.card];
           set({
-            smallDeck: nextDeck,
+            smallDeck: second.nextDeck,
             activeModal: {
               type: 'OPPORTUNITY',
               playerId: modal.playerId,
-              card,
+              cards,
+              selectedIndex: 0,
+              haggleAttempted: false,
+              discountPercent: 0,
             },
           });
         } else {
-          const { card, nextDeck } = drawFromDeck(s.bigDeck, BIG_DEALS);
+          const first = drawFromDeck(s.bigDeck, BIG_DEALS);
+          const second = drawFromDeck(first.nextDeck, BIG_DEALS);
+          const cards: OpportunityCard[] =
+            second.card.id !== first.card.id
+              ? [first.card, second.card]
+              : [first.card];
           set({
-            bigDeck: nextDeck,
+            bigDeck: second.nextDeck,
             activeModal: {
               type: 'OPPORTUNITY',
               playerId: modal.playerId,
-              card,
+              cards,
+              selectedIndex: 0,
+              haggleAttempted: false,
+              discountPercent: 0,
             },
           });
         }
       },
 
+      selectOpportunityIndex: (index) => {
+        const s = get();
+        const modal = s.activeModal;
+        if (!modal || modal.type !== 'OPPORTUNITY') return;
+        if (index < 0 || index >= modal.cards.length) return;
+        set({
+          activeModal: {
+            ...modal,
+            selectedIndex: index,
+            haggleAttempted: false,
+            discountPercent: 0,
+          },
+        });
+      },
+
+      haggleOpportunity: () => {
+        const s = get();
+        const modal = s.activeModal;
+        if (!modal || modal.type !== 'OPPORTUNITY' || modal.haggleAttempted) {
+          return { succeeded: false, message: 'امکان چانه‌زنی نیست.' };
+        }
+        const player = s.players.find((p) => p.id === modal.playerId);
+        const card = modal.cards[modal.selectedIndex];
+        const succeeded = Math.random() < 0.6;
+
+        if (succeeded) {
+          set({
+            activeModal: {
+              ...modal,
+              haggleAttempted: true,
+              discountPercent: 0.15,
+            },
+            logs: [
+              makeLog(
+                s.turn,
+                `🤝 چانه‌زنی موفق ${player?.name ?? ''}! ۱۵٪ تخفیف روی «${card.title}» گرفته شد.`,
+                'gold',
+                player
+              ),
+              ...s.logs,
+            ].slice(0, 80),
+          });
+          return {
+            succeeded: true,
+            message: 'عالی! فروشنده با ۱۵٪ تخفیف موافقت کرد!',
+          };
+        }
+
+        // Seller walked away from this card
+        const remainingCards = modal.cards.filter(
+          (_, i) => i !== modal.selectedIndex
+        );
+        set({
+          activeModal:
+            remainingCards.length > 0
+              ? {
+                  ...modal,
+                  cards: remainingCards,
+                  selectedIndex: 0,
+                  haggleAttempted: false,
+                  discountPercent: 0,
+                }
+              : null,
+          logs: [
+            makeLog(
+              s.turn,
+              `😤 چانه‌زنی ناموفق! فروشنده «${card.title}» از معامله منصرف شد.`,
+              'negative',
+              player
+            ),
+            ...s.logs,
+          ].slice(0, 80),
+        });
+        return {
+          succeeded: false,
+          message: 'فروشنده ناراحت شد و این پیشنهاد را پس گرفت!',
+        };
+      },
+
       buyCurrentOpportunity: (quantity = 1) => {
         const s = get();
         const modal = s.activeModal;
-        if (!modal || modal.type !== 'OPPORTUNITY') return { error: 'معامله فعالی وجود ندارد.' };
-
+        if (!modal || modal.type !== 'OPPORTUNITY') {
+          return { error: 'معامله فعالی وجود ندارد.' };
+        }
+        const card = modal.cards[modal.selectedIndex];
         const idx = s.players.findIndex((p) => p.id === modal.playerId);
         if (idx === -1) return { error: 'بازیکن یافت نشد.' };
 
         const { player: updated, totalDownPayment, error } = buyOpportunity(
           s.players[idx],
-          modal.card,
+          card,
           quantity,
-          s.inflationIndex
+          s.inflationIndex,
+          modal.discountPercent
         );
 
         if (error) return { error };
@@ -743,9 +1094,11 @@ export const useGameStore = create<GameState>()(
         const logs = [
           makeLog(
             s.turn,
-            `${finalPlayer.name} دارایی «${modal.card.title}»${
+            `${finalPlayer.name} دارایی «${card.title}»${
               quantity > 1 ? ` (${quantity} واحد)` : ''
-            } را با ${totalDownPayment} م.ت خریداری کرد.`,
+            } را با ${totalDownPayment} م.ت خریداری کرد${
+              modal.discountPercent > 0 ? ' (با ۱۵٪ تخفیف!)' : ''
+            }.`,
             'positive',
             finalPlayer
           ),
@@ -789,7 +1142,7 @@ export const useGameStore = create<GameState>()(
           logs: [
             makeLog(
               s.turn,
-              `${player?.name ?? 'بازیکن'} از فرصت «${modal.card.title}» صرف‌نظر کرد.`,
+              `${player?.name ?? 'بازیکن'} از فرصت‌های این نوبت صرف‌نظر کرد.`,
               'info',
               player
             ),
@@ -804,6 +1157,7 @@ export const useGameStore = create<GameState>()(
         if (!modal || modal.type !== 'OPPORTUNITY') {
           return { error: 'معامله فعالی وجود ندارد.' };
         }
+        const card = modal.cards[modal.selectedIndex];
         const sellerIdx = s.players.findIndex((p) => p.id === modal.playerId);
         const buyerIdx = s.players.findIndex((p) => p.id === buyerId);
         if (sellerIdx === -1 || buyerIdx === -1 || sellerIdx === buyerIdx) {
@@ -835,12 +1189,15 @@ export const useGameStore = create<GameState>()(
           activeModal: {
             type: 'OPPORTUNITY',
             playerId: buyer.id,
-            card: modal.card,
+            cards: [card],
+            selectedIndex: 0,
+            haggleAttempted: false,
+            discountPercent: 0,
           },
           logs: [
             makeLog(
               s.turn,
-              `${seller.name} کارت فرصت «${modal.card.title}» را با حق معرفی ${cleanFee} م.ت به ${buyer.name} واگذار کرد.`,
+              `${seller.name} کارت فرصت «${card.title}» را با حق معرفی ${cleanFee} م.ت به ${buyer.name} واگذار کرد.`,
               'gold',
               seller
             ),
@@ -903,7 +1260,7 @@ export const useGameStore = create<GameState>()(
         }
       },
 
-      resolveDoodad: (useInstallment) => {
+      resolveDoodad: (choice) => {
         const s = get();
         const modal = s.activeModal;
         if (!modal || modal.type !== 'DOODAD') return;
@@ -914,8 +1271,12 @@ export const useGameStore = create<GameState>()(
         let player = s.players[idx];
         const logs = [...s.logs];
 
-        if (useInstallment && modal.card.installmentOption) {
-          const opt = modal.card.installmentOption;
+        if (choice === 'INSTALLMENT') {
+          const opt = modal.card.installmentOption ?? {
+            label: 'پرداخت اقساطی / چکی',
+            debtAmount: roundMoney(modal.card.cost * 1.4),
+            monthlyPayment: Math.max(1, roundMoney(modal.card.cost * 0.15)),
+          };
           player = {
             ...player,
             liabilities: [
@@ -931,8 +1292,27 @@ export const useGameStore = create<GameState>()(
           logs.unshift(
             makeLog(
               s.turn,
-              `${player.name} «${modal.card.title}» را قسطی خرید (+${opt.debtAmount} م.ت بدهی، قسط ${opt.monthlyPayment} م.ت/ماه).`,
+              `${player.name} «${modal.card.title}» را قسطی/چکی پرداخت کرد (+${opt.debtAmount} م.ت بدهی، قسط ${opt.monthlyPayment} م.ت/ماه).`,
               'negative',
+              player
+            )
+          );
+        } else if (choice === 'FRUGAL') {
+          // Smart frugal alternative: pay 60% cash, 50% chance to save cleanly, 50% chance +1M minor fix
+          const baseReduced = roundMoney(modal.card.cost * 0.6);
+          const extra = Math.random() < 0.5 ? 0 : 1;
+          const finalCost = roundMoney(baseReduced + extra);
+          player = {
+            ...player,
+            cash: roundMoney(player.cash - finalCost),
+          };
+          logs.unshift(
+            makeLog(
+              s.turn,
+              `💡 ${player.name} با مدیریت هزینه برای «${modal.card.title}» فقط ${finalCost} م.ت پرداخت کرد (صرفه‌جویی ${roundMoney(
+                modal.card.cost - finalCost
+              )} م.ت).`,
+              'info',
               player
             )
           );
@@ -944,7 +1324,7 @@ export const useGameStore = create<GameState>()(
           logs.unshift(
             makeLog(
               s.turn,
-              `${player.name} بابت «${modal.card.title}» مبلغ ${modal.card.cost} م.ت پرداخت کرد.`,
+              `${player.name} بابت «${modal.card.title}» مبلغ ${modal.card.cost} م.ت نقدی پرداخت کرد.`,
               'negative',
               player
             )
@@ -1045,7 +1425,7 @@ export const useGameStore = create<GameState>()(
             logs.unshift(
               makeLog(
                 s.turn,
-                `شوک ارزی! هزینه‌های زندگی و اجاره همه بازیکنان ۱۰٪ افزایش یافت.`,
+                `شوک ارزی! هزینه‌های زندگی و اجاره ۱۰٪ افزایش یافت.`,
                 'negative'
               )
             );
@@ -1102,6 +1482,128 @@ export const useGameStore = create<GameState>()(
         set({ players, activeModal: null, logs: logs.slice(0, 80) });
       },
 
+      resolveBaby: (smartBudget) => {
+        const s = get();
+        const modal = s.activeModal;
+        if (!modal || modal.type !== 'BABY') return;
+
+        const idx = s.players.findIndex((p) => p.id === modal.playerId);
+        if (idx === -1) return;
+
+        let player = s.players[idx];
+        const logs = [...s.logs];
+
+        if (!modal.maxReached) {
+          if (smartBudget && player.cash >= 10) {
+            player = {
+              ...player,
+              cash: roundMoney(player.cash - 10),
+              childrenCount: player.childrenCount + 1,
+              childCostMultiplier: Math.min(player.childCostMultiplier ?? 1, 0.75),
+            };
+            logs.unshift(
+              makeLog(
+                s.turn,
+                `👶 ${player.name} با برنامه‌ریزی هوشمند (۱۰ م.ت)، هزینه ماهانه فرزندان را ۲۵٪ کاهش داد!`,
+                'gold',
+                player
+              )
+            );
+          } else {
+            player = {
+              ...player,
+              childrenCount: player.childrenCount + 1,
+            };
+            logs.unshift(
+              makeLog(
+                s.turn,
+                `👶 فرزند جدید به خانواده ${player.name} اضافه شد (+${modal.baseChildCost} م.ت هزینه ماهانه).`,
+                'gold',
+                player
+              )
+            );
+          }
+        }
+
+        const players = s.players.map((p, i) =>
+          i === idx ? recordHistory(player, s.turn) : p
+        );
+        set({ players, activeModal: null, logs: logs.slice(0, 80) });
+      },
+
+      resolveDownsized: (choice) => {
+        const s = get();
+        const modal = s.activeModal;
+        if (!modal || modal.type !== 'DOWNSIZED') return;
+
+        const idx = s.players.findIndex((p) => p.id === modal.playerId);
+        if (idx === -1) return;
+
+        let player = s.players[idx];
+        const logs = [...s.logs];
+
+        if (choice === 'FREELANCE') {
+          const halfCost = roundMoney(modal.cost * 0.5);
+          player = {
+            ...player,
+            cash: roundMoney(player.cash - halfCost),
+            skippedTurns: player.skippedTurns + 1,
+          };
+          logs.unshift(
+            makeLog(
+              s.turn,
+              `⚡ ${player.name} در «${modal.label}» با فریلنسری سریع خسارت را نصف کرد (${halfCost} م.ت و فقط ۱ نوبت محرومیت).`,
+              'info',
+              player
+            )
+          );
+        } else if (choice === 'UPSKILL') {
+          const raise = roundMoney(player.profession.salary * 0.15);
+          player = {
+            ...player,
+            cash: roundMoney(player.cash - modal.cost),
+            skippedTurns: player.skippedTurns + 1,
+            salaryBonus: roundMoney((player.salaryBonus ?? 0) + raise),
+          };
+          logs.unshift(
+            makeLog(
+              s.turn,
+              `🚀 ${player.name} تهدید «${modal.label}» را به فرصت تبدیل کرد! پرداخت ${modal.cost} م.ت و ۱ نوبت محرومیت، اما حقوق ماهانه +${raise} م.ت رشد کرد!`,
+              'gold',
+              player
+            )
+          );
+        } else {
+          player = {
+            ...player,
+            cash: roundMoney(player.cash - modal.cost),
+            skippedTurns: player.skippedTurns + 2,
+          };
+          logs.unshift(
+            makeLog(
+              s.turn,
+              `${player.name} دچار «${modal.label}» شد: پرداخت ${modal.cost} م.ت و ۲ نوبت محرومیت.`,
+              'negative',
+              player
+            )
+          );
+        }
+
+        const players = s.players.map((p, i) =>
+          i === idx ? recordHistory(player, s.turn) : p
+        );
+        const nextModal: ActiveModal | null =
+          player.cash < 0
+            ? {
+                type: 'BANKRUPTCY_RESCUE',
+                playerId: player.id,
+                deficit: Math.abs(player.cash),
+              }
+            : null;
+
+        set({ players, activeModal: nextModal, logs: logs.slice(0, 80) });
+      },
+
       closeSimpleModal: () => {
         set({ activeModal: null });
       },
@@ -1118,6 +1620,7 @@ export const useGameStore = create<GameState>()(
         const space = modal.space;
         const logs = [...s.logs];
         let nextModal: ActiveModal | null = null;
+        let soloBestTurns = s.soloBestTurns;
 
         if (space.type === 'FAST_TAX' || space.type === 'FAST_LAWSUIT') {
           const loss = roundMoney(player.cash * (space.cashLossPercent ?? 0.5));
@@ -1138,12 +1641,7 @@ export const useGameStore = create<GameState>()(
               charityTurnsLeft: player.charityTurnsLeft + 3,
             };
             logs.unshift(
-              makeLog(
-                s.turn,
-                `${player.name} وقف کلان انجام داد!`,
-                'gold',
-                player
-              )
+              makeLog(s.turn, `${player.name} وقف کلان انجام داد!`, 'gold', player)
             );
           }
         } else if (space.type === 'DREAM' && accept && space.cost) {
@@ -1153,6 +1651,10 @@ export const useGameStore = create<GameState>()(
               cash: roundMoney(player.cash - space.cost),
             };
             const dream = DREAMS.find((d) => d.id === player.dreamId);
+            if (s.mode === 'SOLO') {
+              soloBestTurns =
+                soloBestTurns === null ? s.turn : Math.min(soloBestTurns, s.turn);
+            }
             logs.unshift(
               makeLog(
                 s.turn,
@@ -1164,7 +1666,7 @@ export const useGameStore = create<GameState>()(
             nextModal = {
               type: 'GAME_OVER',
               winnerId: player.id,
-              reason: `خرید رویای مالی «${dream?.title ?? space.title}» در مسیر سریع!`,
+              reason: `خرید رویای مالی «${dream?.title ?? space.title}» در دور ${s.turn}!`,
             };
           }
         } else if (
@@ -1191,6 +1693,10 @@ export const useGameStore = create<GameState>()(
               )
             );
             if (checkFastTrackCashFlowWin(player)) {
+              if (s.mode === 'SOLO') {
+                soloBestTurns =
+                  soloBestTurns === null ? s.turn : Math.min(soloBestTurns, s.turn);
+              }
               logs.unshift(
                 makeLog(
                   s.turn,
@@ -1202,7 +1708,7 @@ export const useGameStore = create<GameState>()(
               nextModal = {
                 type: 'GAME_OVER',
                 winnerId: player.id,
-                reason: 'افزایش جریان نقدی مسیر سریع به میزان +۵۰۰ م.ت!',
+                reason: `افزایش جریان نقدی مسیر سریع به میزان +۵۰۰ م.ت در دور ${s.turn}!`,
               };
             }
           }
@@ -1213,6 +1719,7 @@ export const useGameStore = create<GameState>()(
         );
         set({
           players,
+          soloBestTurns,
           activeModal: nextModal,
           logs: logs.slice(0, 80),
         });
@@ -1437,11 +1944,20 @@ export const useGameStore = create<GameState>()(
         const totalPlayers = s.players.length;
         let nextIdx = (s.currentPlayerIndex + 1) % totalPlayers;
         let nextTurn = s.turn;
+        let newGold = s.goldMarketPrice;
+        let goldTrend = s.goldPriceTrend;
+
         if (nextIdx === 0) {
           nextTurn += 1;
+          newGold = nextGoldPrice(s.goldMarketPrice, s.inflationIndex);
+          goldTrend =
+            newGold > s.goldMarketPrice
+              ? 'UP'
+              : newGold < s.goldMarketPrice
+              ? 'DOWN'
+              : 'FLAT';
         }
 
-        // Skip eliminated players
         let guard = 0;
         while (
           s.players[nextIdx]?.isBankruptEliminated &&
@@ -1454,7 +1970,10 @@ export const useGameStore = create<GameState>()(
         set({
           currentPlayerIndex: nextIdx,
           turn: nextTurn,
+          goldMarketPrice: newGold,
+          goldPriceTrend: goldTrend,
           hasRolledThisTurn: false,
+          usedStrategicActionThisTurn: false,
         });
       },
 
@@ -1462,11 +1981,9 @@ export const useGameStore = create<GameState>()(
         const s = get();
         if (s.screen !== 'PLAYING' || s.isRollingDice) return;
 
-        // 1. If a MARKET modal is waiting on a Bot responder
         if (s.activeModal?.type === 'MARKET') {
           const modal = s.activeModal;
           if (modal.responderIds.length === 0) {
-            // Only auto-close if current turn player is also a bot
             const owner = s.players.find((p) => p.id === modal.playerId);
             if (owner?.isBot) {
               set({ activeModal: null });
@@ -1492,7 +2009,6 @@ export const useGameStore = create<GameState>()(
         const current = s.players[s.currentPlayerIndex];
         if (!current || !current.isBot) return;
 
-        // 2. If there is an active modal for this bot
         if (s.activeModal) {
           const m = s.activeModal;
           if (m.type === 'GAME_OVER') return;
@@ -1502,27 +2018,28 @@ export const useGameStore = create<GameState>()(
             return;
           }
           if (m.type === 'OPPORTUNITY') {
-            const decision = botEvaluateOpportunity(
-              current,
-              m.card,
-              s.inflationIndex
-            );
-            if (decision.action === 'BUY') {
-              if (decision.neededLoan > 0) {
-                get().playerTakeBankLoan(current.id, decision.neededLoan);
+            // Bot evaluates all drafted cards and picks the first good one
+            for (let i = 0; i < m.cards.length; i++) {
+              const decision = botEvaluateOpportunity(
+                current,
+                m.cards[i],
+                s.inflationIndex
+              );
+              if (decision.action === 'BUY') {
+                get().selectOpportunityIndex(i);
+                if (decision.neededLoan > 0) {
+                  get().playerTakeBankLoan(current.id, decision.neededLoan);
+                }
+                const res = get().buyCurrentOpportunity(decision.quantity);
+                if (!res.error) return;
               }
-              const res = get().buyCurrentOpportunity(decision.quantity);
-              if (res.error) {
-                get().passCurrentOpportunity();
-              }
-            } else {
-              get().passCurrentOpportunity();
             }
+            get().passCurrentOpportunity();
             return;
           }
           if (m.type === 'DOODAD') {
             const choice = botDecideDoodad(current, m.card);
-            get().resolveDoodad(choice === 'INSTALLMENT');
+            get().resolveDoodad(choice);
             return;
           }
           if (m.type === 'MACRO_EVENT') {
@@ -1534,11 +2051,15 @@ export const useGameStore = create<GameState>()(
             get().resolveCharity(botDecideCharity(current, m.cost));
             return;
           }
-          if (
-            m.type === 'BABY' ||
-            m.type === 'DOWNSIZED' ||
-            m.type === 'ESCAPED_RAT_RACE'
-          ) {
+          if (m.type === 'BABY') {
+            get().resolveBaby(current.cash >= 25);
+            return;
+          }
+          if (m.type === 'DOWNSIZED') {
+            get().resolveDownsized('FREELANCE');
+            return;
+          }
+          if (m.type === 'ESCAPED_RAT_RACE') {
             get().closeSimpleModal();
             return;
           }
@@ -1551,14 +2072,12 @@ export const useGameStore = create<GameState>()(
               get().declareBankruptcy(current.id);
               return;
             }
-            // Try safe bank loan first
             const safeLoan = maxSafeBankLoan(current);
             const needed = Math.ceil(Math.abs(current.cash) / 10) * 10;
             if (safeLoan >= needed) {
               get().playerTakeBankLoan(current.id, needed);
               return;
             }
-            // Otherwise emergency sell first asset
             if (current.assets.length > 0) {
               get().playerEmergencySellAsset(current.id, current.assets[0].id);
               return;
@@ -1569,7 +2088,6 @@ export const useGameStore = create<GameState>()(
           return;
         }
 
-        // 3. Proactive bank loan repayment by bot if cash surplus
         const bankLoan = current.liabilities.find((l) => l.isBankLoan);
         if (bankLoan && current.cash >= 50) {
           const repay = Math.min(
@@ -1581,7 +2099,6 @@ export const useGameStore = create<GameState>()(
           }
         }
 
-        // 4. Roll or End Turn
         if (!s.hasRolledThisTurn) {
           get().rollDice(current.charityTurnsLeft > 0 ? 2 : 1);
         } else {
@@ -1590,7 +2107,7 @@ export const useGameStore = create<GameState>()(
       },
     }),
     {
-      name: 'exit-the-loop-storage-v1',
+      name: 'exit-the-loop-storage-v2',
       partialize: (state) => ({
         screen: state.screen,
         theme: state.theme,
@@ -1599,9 +2116,13 @@ export const useGameStore = create<GameState>()(
         turn: state.turn,
         inflationIndex: state.inflationIndex,
         inflationWaveCount: state.inflationWaveCount,
+        goldMarketPrice: state.goldMarketPrice,
+        goldPriceTrend: state.goldPriceTrend,
+        soloBestTurns: state.soloBestTurns,
         players: state.players,
         currentPlayerIndex: state.currentPlayerIndex,
         hasRolledThisTurn: state.hasRolledThisTurn,
+        usedStrategicActionThisTurn: state.usedStrategicActionThisTurn,
         lastDice: state.lastDice,
         smallDeck: state.smallDeck,
         bigDeck: state.bigDeck,

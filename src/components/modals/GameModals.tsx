@@ -37,6 +37,8 @@ export const GameModals: React.FC = () => {
     mode,
     inflationIndex,
     chooseDealTier,
+    selectOpportunityIndex,
+    haggleOpportunity,
     buyCurrentOpportunity,
     passCurrentOpportunity,
     sellOpportunityToPlayer,
@@ -45,6 +47,8 @@ export const GameModals: React.FC = () => {
     resolveDoodad,
     resolveMacroEvent,
     resolveCharity,
+    resolveBaby,
+    resolveDownsized,
     closeSimpleModal,
     resolveFastTrackSpace,
     playerTakeBankLoan,
@@ -55,6 +59,7 @@ export const GameModals: React.FC = () => {
 
   const [quantity, setQuantity] = useState<number>(1);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [haggleMsg, setHaggleMsg] = useState<string | null>(null);
   const [showTransfer, setShowTransfer] = useState(false);
   const [transferBuyerId, setTransferBuyerId] = useState<string>('');
   const [transferFee, setTransferFee] = useState<number>(5);
@@ -140,14 +145,16 @@ export const GameModals: React.FC = () => {
           </div>
         )}
 
-        {/* 2. OPPORTUNITY CARD */}
+        {/* 2. OPPORTUNITY CARD (2-Card Draft + Haggling) */}
         {activeModal.type === 'OPPORTUNITY' && (() => {
-          const card = activeModal.card;
+          const card = activeModal.cards[activeModal.selectedIndex];
           const player = players.find((p) => p.id === activeModal.playerId)!;
           const adjusted = getInflationAdjustedCost(card, inflationIndex);
+          const discountMult = Math.max(0.5, 1 - activeModal.discountPercent);
+          const discountedDown = roundMoney(adjusted.downPayment * discountMult);
           const roi = calculateMonthlyROI(card, inflationIndex);
           const totalNeeded = roundMoney(
-            adjusted.downPayment * (card.tradableUnits ? quantity : 1)
+            discountedDown * (card.tradableUnits ? quantity : 1)
           );
           const totalCashFlow = roundMoney(
             card.monthlyCashFlow * (card.tradableUnits ? quantity : 1)
@@ -162,7 +169,49 @@ export const GameModals: React.FC = () => {
           );
 
           return (
-            <div className="p-6 space-y-4">
+            <div className="p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+              {/* Draft Picker when 2 cards available */}
+              {activeModal.cards.length > 1 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                    از بین ۲ پیشنهاد موجود، گزینه بهتر را انتخاب و مقایسه کنید:
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {activeModal.cards.map((c, idx) => {
+                      const isSel = idx === activeModal.selectedIndex;
+                      const cAdj = getInflationAdjustedCost(c, inflationIndex);
+                      const cRoi = calculateMonthlyROI(c, inflationIndex);
+                      return (
+                        <button
+                          key={c.id}
+                          onClick={() => {
+                            setQuantity(1);
+                            setErrorMsg(null);
+                            setHaggleMsg(null);
+                            selectOpportunityIndex(idx);
+                          }}
+                          className={`text-right p-2.5 rounded-xl border transition cursor-pointer ${
+                            isSel
+                              ? 'border-emerald-500 bg-emerald-500/15 ring-1 ring-emerald-500'
+                              : 'border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="text-xs font-black line-clamp-1">
+                            {c.title}
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] mt-1 tabular-nums text-slate-500 dark:text-slate-300">
+                            <span>نقد: {cAdj.downPayment} م.ت</span>
+                            <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                              {cRoi !== null ? `ROI ${cRoi}%` : 'رشد قیمت'}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <span
@@ -174,6 +223,7 @@ export const GameModals: React.FC = () => {
                   >
                     {card.tier === 'BIG' ? 'معامله بزرگ' : 'معامله کوچک'} •{' '}
                     {player.name}
+                    {activeModal.discountPercent > 0 && ' • ۱۵٪ تخفیف!'}
                   </span>
                   <h3 className="text-lg font-black">{card.title}</h3>
                 </div>
@@ -271,10 +321,29 @@ export const GameModals: React.FC = () => {
                 </div>
               )}
 
+              {haggleMsg && (
+                <div className="text-xs px-3 py-2 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 font-bold">
+                  {haggleMsg}
+                </div>
+              )}
+
               {errorMsg && (
                 <div className="text-xs px-3 py-2 rounded-xl bg-rose-500/15 text-rose-500 font-medium">
                   {errorMsg}
                 </div>
+              )}
+
+              {/* Haggle / Negotiate button */}
+              {!activeModal.haggleAttempted && (
+                <button
+                  onClick={() => {
+                    const res = haggleOpportunity();
+                    setHaggleMsg(res.message);
+                  }}
+                  className="w-full py-2 px-3 rounded-xl border border-dashed border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold text-xs transition cursor-pointer"
+                >
+                  🤝 چانه‌زنی با فروشنده برای ۱۵٪ تخفیف (۶۰٪ شانس موفقیت | ریسک پریدن معامله)
+                </button>
               )}
 
               {/* Quick Loan Helper if short on cash */}
@@ -368,6 +437,7 @@ export const GameModals: React.FC = () => {
                     else {
                       setQuantity(1);
                       setErrorMsg(null);
+                      setHaggleMsg(null);
                     }
                   }}
                   disabled={shortfall > 0}
@@ -379,6 +449,7 @@ export const GameModals: React.FC = () => {
                   onClick={() => {
                     setQuantity(1);
                     setErrorMsg(null);
+                    setHaggleMsg(null);
                     passCurrentOpportunity();
                   }}
                   className="px-5 py-3 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 font-bold text-sm transition cursor-pointer"
@@ -479,43 +550,61 @@ export const GameModals: React.FC = () => {
           );
         })()}
 
-        {/* 4. DOODAD CARD */}
-        {activeModal.type === 'DOODAD' && (
-          <div className="p-6 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-rose-500/15 text-rose-500 flex items-center justify-center">
-                <ShoppingBag className="w-6 h-6" />
-              </div>
-              <div>
-                <span className="text-[10px] font-black text-rose-500">
-                  خرج اضافه (اجباری)
-                </span>
-                <h3 className="text-lg font-black">{activeModal.card.title}</h3>
-              </div>
-            </div>
+        {/* 4. DOODAD CARD (3 Real Tactical Choices) */}
+        {activeModal.type === 'DOODAD' && (() => {
+          const card = activeModal.card;
+          const frugalEst = roundMoney(card.cost * 0.6);
+          const instOpt = card.installmentOption ?? {
+            label: `خرید چکی / اقساطی (${roundMoney(card.cost * 1.4)} م.ت بدهی، قسط ${Math.max(
+              1,
+              roundMoney(card.cost * 0.15)
+            )} م.ت/ماه)`,
+            debtAmount: roundMoney(card.cost * 1.4),
+            monthlyPayment: Math.max(1, roundMoney(card.cost * 0.15)),
+          };
 
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              {activeModal.card.description}
-            </p>
+          return (
+            <div className="p-6 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-rose-500/15 text-rose-500 flex items-center justify-center">
+                  <ShoppingBag className="w-6 h-6" />
+                </div>
+                <div>
+                  <span className="text-[10px] font-black text-rose-500">
+                    خرج اضافه — نحوه مدیریت هزینه را انتخاب کنید
+                  </span>
+                  <h3 className="text-lg font-black">{card.title}</h3>
+                </div>
+              </div>
 
-            <div className="flex flex-col gap-2.5 pt-1">
-              <button
-                onClick={() => resolveDoodad(false)}
-                className="w-full py-3 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-black text-sm tabular-nums cursor-pointer"
-              >
-                پرداخت نقدی ({activeModal.card.cost} م.ت)
-              </button>
-              {activeModal.card.installmentOption && (
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {card.description}
+              </p>
+
+              <div className="flex flex-col gap-2.5 pt-1">
                 <button
-                  onClick={() => resolveDoodad(true)}
-                  className="w-full py-3 rounded-xl border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-300 font-bold text-xs cursor-pointer"
+                  onClick={() => resolveDoodad('FRUGAL')}
+                  className="w-full text-right px-4 py-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold text-xs cursor-pointer"
                 >
-                  {activeModal.card.installmentOption.label}
+                  💡 مدیریت هوشمند و گزینه اقتصادی (پرداخت حدود {frugalEst} تا{' '}
+                  {roundMoney(frugalEst + 1)} م.ت)
                 </button>
-              )}
+                <button
+                  onClick={() => resolveDoodad('CASH')}
+                  className="w-full py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-black text-xs tabular-nums cursor-pointer"
+                >
+                  پرداخت نقدی کامل ({card.cost} م.ت)
+                </button>
+                <button
+                  onClick={() => resolveDoodad('INSTALLMENT')}
+                  className="w-full py-2.5 rounded-xl border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-300 font-bold text-xs cursor-pointer"
+                >
+                  {instOpt.label}
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* 5. MACRO EVENT */}
         {activeModal.type === 'MACRO_EVENT' && (
@@ -593,51 +682,100 @@ export const GameModals: React.FC = () => {
           </div>
         )}
 
-        {/* 7. BABY */}
-        {activeModal.type === 'BABY' && (
-          <div className="p-6 space-y-4 text-center">
-            <div className="w-14 h-14 mx-auto rounded-2xl bg-pink-500/15 text-pink-500 flex items-center justify-center">
-              <Baby className="w-8 h-8" />
+        {/* 7. BABY (Interactive Choice) */}
+        {activeModal.type === 'BABY' && (() => {
+          const player = players.find((p) => p.id === activeModal.playerId)!;
+          return (
+            <div className="p-6 space-y-4 text-center">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-pink-500/15 text-pink-500 flex items-center justify-center">
+                <Baby className="w-8 h-8" />
+              </div>
+              <h3 className="text-lg font-black">
+                {activeModal.maxReached
+                  ? 'حداکثر تعداد فرزندان (۳ فرزند) تکمیل است!'
+                  : 'قدم نو رسیده مبارک!'}
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                {activeModal.maxReached
+                  ? 'هزینه جدیدی به مخارج ماهانه شما اضافه نشد.'
+                  : 'چطور می‌خواهید بودجه خانواده را برای فرزند جدید مدیریت کنید؟'}
+              </p>
+              {activeModal.maxReached ? (
+                <button
+                  onClick={() => resolveBaby(false)}
+                  className="w-full py-3 rounded-xl bg-pink-500 hover:bg-pink-400 text-white font-black text-sm cursor-pointer"
+                >
+                  تایید
+                </button>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  <button
+                    onClick={() => resolveBaby(true)}
+                    disabled={player.cash < 10}
+                    className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black text-xs cursor-pointer"
+                  >
+                    💡 برنامه‌ریزی هوشمند (پرداخت ۱۰ م.ت الان → کاهش دائمی ۲۵٪ هزینه فرزندان)
+                  </button>
+                  <button
+                    onClick={() => resolveBaby(false)}
+                    className="w-full py-2.5 rounded-xl bg-pink-500/15 hover:bg-pink-500/25 border border-pink-500/40 text-pink-600 dark:text-pink-300 font-bold text-xs cursor-pointer"
+                  >
+                    سبک زندگی استاندارد (+{activeModal.baseChildCost} م.ت به هزینه ماهانه)
+                  </button>
+                </div>
+              )}
             </div>
-            <h3 className="text-lg font-black">
-              {activeModal.maxReached
-                ? 'حداکثر تعداد فرزندان (۳ فرزند) تکمیل است!'
-                : 'قدم نو رسیده مبارک!'}
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-300">
-              {activeModal.maxReached
-                ? 'هزینه جدیدی به مخارج ماهانه شما اضافه نشد.'
-                : `ماهانه ${activeModal.addedCost} م.ت به هزینه‌های زندگی شما اضافه شد.`}
-            </p>
-            <button
-              onClick={closeSimpleModal}
-              className="w-full py-3 rounded-xl bg-pink-500 hover:bg-pink-400 text-white font-black text-sm cursor-pointer"
-            >
-              تایید
-            </button>
-          </div>
-        )}
+          );
+        })()}
 
-        {/* 8. DOWNSIZED */}
-        {activeModal.type === 'DOWNSIZED' && (
-          <div className="p-6 space-y-4 text-center">
-            <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-500/15 text-rose-500 flex items-center justify-center">
-              <TrendingDown className="w-8 h-8" />
+        {/* 8. DOWNSIZED (3 Real Tactical Choices) */}
+        {activeModal.type === 'DOWNSIZED' && (() => {
+          const player = players.find((p) => p.id === activeModal.playerId)!;
+          const halfCost = roundMoney(activeModal.cost * 0.5);
+          const salaryRaise = roundMoney(player.profession.salary * 0.15);
+          return (
+            <div className="p-6 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-rose-500/15 text-rose-500 flex items-center justify-center">
+                  <TrendingDown className="w-6 h-6" />
+                </div>
+                <div>
+                  <span className="text-[10px] font-black text-rose-500">
+                    بحران شغلی — واکنش خود را انتخاب کنید
+                  </span>
+                  <h3 className="text-lg font-black text-rose-500">
+                    {activeModal.label}
+                  </h3>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                چگونه این بحران را مدیریت می‌کنید؟ انتخاب شما روی نقدینگی، تعداد نوبت‌های محرومیت و درآمد آینده اثر می‌گذارد:
+              </p>
+
+              <div className="flex flex-col gap-2.5">
+                <button
+                  onClick={() => resolveDownsized('FREELANCE')}
+                  className="w-full text-right px-4 py-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold text-xs cursor-pointer"
+                >
+                  ⚡ فریلنسری و کار موقت سریع: پرداخت فقط {halfCost} م.ت (نصف هزینه) و ۱ نوبت محرومیت
+                </button>
+                <button
+                  onClick={() => resolveDownsized('UPSKILL')}
+                  className="w-full text-right px-4 py-3 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold text-xs cursor-pointer"
+                >
+                  🚀 تبدیل تهدید به فرصت (آموزش تخصصی): پرداخت {activeModal.cost} م.ت و ۱ نوبت محرومیت، اما حقوق شما برای همیشه +{salaryRaise} م.ت رشد می‌کند!
+                </button>
+                <button
+                  onClick={() => resolveDownsized('CLASSIC')}
+                  className="w-full text-right px-4 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 font-bold text-xs cursor-pointer"
+                >
+                  استراحت کلاسیک: پرداخت {activeModal.cost} م.ت و ۲ نوبت محرومیت
+                </button>
+              </div>
             </div>
-            <h3 className="text-lg font-black text-rose-500">
-              {activeModal.label}
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              مبلغ <strong className="tabular-nums">{activeModal.cost} م.ت</strong> (معادل یک ماه کل هزینه‌ها) از حساب شما کسر شد و ۲ نوبت آینده را از دست می‌دهید.
-            </p>
-            <button
-              onClick={closeSimpleModal}
-              className="w-full py-3 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-black text-sm cursor-pointer"
-            >
-              متوجه شدم
-            </button>
-          </div>
-        )}
+          );
+        })()}
 
         {/* 9. FAST TRACK SPACE */}
         {activeModal.type === 'FAST_TRACK_SPACE' && (() => {

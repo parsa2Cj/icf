@@ -22,11 +22,13 @@ export function calculateFinancialSummary(player: Player): FinancialSummary {
   const passiveIncome = roundMoney(
     player.assets.reduce((sum, a) => sum + a.monthlyCashFlow, 0)
   );
-  const salary = player.profession.salary;
+  const salary = roundMoney(player.profession.salary + (player.salaryBonus ?? 0));
   const totalIncome = roundMoney(salary + passiveIncome);
 
   const childrenExpense = roundMoney(
-    player.childrenCount * player.profession.costPerChild
+    player.childrenCount *
+      player.profession.costPerChild *
+      (player.childCostMultiplier ?? 1)
   );
   const liabilitiesPayment = roundMoney(
     player.liabilities.reduce((sum, l) => sum + l.monthlyPayment, 0)
@@ -100,9 +102,13 @@ export function createPlayer(
     position: 0,
     paydayCrossCount: 0,
     cash: profession.startingCash,
+    salaryBonus: 0,
+    skillUpCount: 0,
+    lifestyleCutCount: 0,
     baseLivingExpense: profession.baseLivingExpense,
     rentExpense: profession.rentExpense,
     childrenCount: 0,
+    childCostMultiplier: 1,
     assets: [],
     liabilities: initialLiabilities,
     charityTurnsLeft: 0,
@@ -282,11 +288,14 @@ export function buyOpportunity(
   player: Player,
   card: OpportunityCard,
   quantity = 1,
-  inflationIndex = 1
+  inflationIndex = 1,
+  discountPercent = 0
 ): { player: Player; totalDownPayment: number; error?: string } {
   const qty = card.tradableUnits ? Math.max(1, Math.floor(quantity)) : 1;
   const adjusted = getInflationAdjustedCost(card, inflationIndex);
-  const totalDownPayment = roundMoney(adjusted.downPayment * qty);
+  const discountMult = Math.max(0.5, 1 - discountPercent);
+  const discountedDown = roundMoney(adjusted.downPayment * discountMult);
+  const totalDownPayment = roundMoney(discountedDown * qty);
 
   if (player.cash < totalDownPayment) {
     return {
@@ -303,7 +312,7 @@ export function buyOpportunity(
     assetType: card.assetType,
     symbol: card.symbol,
     quantity: qty,
-    unitCost: adjusted.cost,
+    unitCost: roundMoney(adjusted.cost * discountMult),
     downPayment: totalDownPayment,
     debtAttached: roundMoney(adjusted.debtAttached * qty),
     monthlyCashFlow: roundMoney(card.monthlyCashFlow * qty),
@@ -572,4 +581,42 @@ export function calculateMonthlyROI(card: OpportunityCard, inflationIndex = 1): 
   const adjusted = getInflationAdjustedCost(card, inflationIndex);
   if (adjusted.downPayment <= 0 || card.monthlyCashFlow <= 0) return null;
   return Math.round((card.monthlyCashFlow / adjusted.downPayment) * 1000) / 10;
+}
+
+export const SKILL_UP_COST = 20;
+export const SKILL_UP_SALARY_GAIN = 4;
+export const MAX_SKILL_UPS = 5;
+export const MAX_LIFESTYLE_CUTS = 3;
+
+export function upgradePlayerSkill(player: Player): { player: Player; error?: string } {
+  if ((player.skillUpCount ?? 0) >= MAX_SKILL_UPS) {
+    return { player, error: 'به حداکثر سطح ارتقای مهارت (۵ بار) رسیده‌اید.' };
+  }
+  if (player.cash < SKILL_UP_COST) {
+    return { player, error: `برای دوره ارتقای مهارت به ${SKILL_UP_COST} م.ت نیاز دارید.` };
+  }
+  return {
+    player: {
+      ...player,
+      cash: roundMoney(player.cash - SKILL_UP_COST),
+      salaryBonus: roundMoney((player.salaryBonus ?? 0) + SKILL_UP_SALARY_GAIN),
+      skillUpCount: (player.skillUpCount ?? 0) + 1,
+    },
+  };
+}
+
+export function cutPlayerLifestyle(player: Player): { player: Player; savedAmount: number; error?: string } {
+  if ((player.lifestyleCutCount ?? 0) >= MAX_LIFESTYLE_CUTS) {
+    return { player, savedAmount: 0, error: 'حداکثر ۳ بار می‌توانید هزینه‌های زندگی را بهینه کنید.' };
+  }
+  const newBase = roundMoney(player.baseLivingExpense * 0.9);
+  const savedAmount = roundMoney(player.baseLivingExpense - newBase);
+  return {
+    player: {
+      ...player,
+      baseLivingExpense: newBase,
+      lifestyleCutCount: (player.lifestyleCutCount ?? 0) + 1,
+    },
+    savedAmount,
+  };
 }
